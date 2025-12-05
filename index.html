@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>爸爸生日快乐！🎉 (手势/2D 版)</title>
+    <style>
+        /* 确保页面全屏，深色背景 */
+        body { 
+            margin: 0; 
+            overflow: hidden; 
+            font-family: 'Inter', sans-serif; 
+            background-color: #0d0d1a;
+            color: #ffffff;
+            touch-action: manipulation;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+        }
+        /* 2D 画布容器 */
+        #canvas2d { 
+            position: absolute; 
+            top: 0; 
+            left: 0; 
+            z-index: 1; 
+        }
+
+        .overlay { 
+            z-index: 10; 
+            position: absolute; 
+            top: 0; 
+            width: 100%; 
+            text-align: center; 
+            padding: 1.5rem; 
+            pointer-events: none; /* 允许点击事件穿透到 body */
+        }
+        .info-box {
+            background: rgba(0, 0, 0, 0.7);
+            border-radius: 12px;
+            padding: 1rem;
+            display: inline-block;
+            box-shadow: 0 4px 15px rgba(255, 0, 100, 0.5);
+            max-width: 90%;
+        }
+        .main-title { 
+            font-size: 2.5rem; 
+            font-weight: 800; 
+            color: #ff69b4; 
+            text-shadow: 0 0 10px #ff69b4; 
+        }
+        .status-text { 
+            margin-top: 0.5rem; 
+            font-size: 1.1rem; 
+            color: #f0f0f0; 
+        }
+        .stage-text { 
+            font-size: 0.9rem; 
+            color: #cccccc; 
+        }
+        .error-message { 
+            color: #ff3333; 
+            font-weight: bold; 
+            margin-top: 10px;
+        }
+    </style>
+    
+    <!-- 引入 MediaPipe Hands 和 Camera Utils CDN -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469440/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3/camera_utils.js"></script>
+
+</head>
+<body>
+    <!-- Canvas 2D 是唯一且主要的渲染引擎 -->
+    <canvas id="canvas2d"></canvas>
+
+    <!-- 顶部叠加信息 -->
+    <div class="overlay">
+        <div class="info-box">
+            <h1 class="main-title" id="main-title">爸爸生日快乐！🎂</h1>
+            <p class="status-text" id="status-text">请在浏览器中允许摄像头访问...</p>
+            <p class="stage-text">当前形态: <span id="current-stage">加载中...</span></p>
+            <p class="error-message hidden" id="error-message">❌ 摄像头或模型加载失败。已切换到点击模式！</p>
+        </div>
+    </div>
+
+    <script>
+        // ----------------------------------------------------
+        // I. 全局配置与初始化
+        // ----------------------------------------------------
+        const canvas = document.getElementById('canvas2d');
+        const ctx = canvas.getContext('2d');
+        const NUM_PARTICLES = 10000;
+        const STAGE_NAMES = ["星云 (散开手掌)", "球体", "爱心", "文字: HAPPY BIRTHDAY", "文字: TO爸爸 (烟花)"];
+        
+        let currentStage = 0;
+        let particles = [];
+        let targetPositions = [];
+        let fireworks = [];
+        let isFireworksActive = false;
+        let lastInteractionTime = 0;
+        const COOLDOWN = 500; // 交互冷却时间
+        
+        let isMediaPipeReady = false;
+        let video, hands;
+
+        const statusTextEl = document.getElementById('status-text');
+        const currentStageEl = document.getElementById('current-stage');
+        const mainTitleEl = document.getElementById('main-title');
+        const errorMessageEl = document.getElementById('error-message');
+
+
+        // ----------------------------------------------------
+        // II. 粒子对象定义 (Canvas 2D)
+        // ----------------------------------------------------
+
+        class Particle {
+            constructor() {
+                this.x = Math.random() * canvas.width;
+                this.y = Math.random() * canvas.height;
+                this.radius = 1 + Math.random();
+                this.color = `hsl(${Math.random() * 30 + 330}, 100%, 70%)`; 
+                this.targetX = this.x;
+                this.targetY = this.y;
+                this.speed = 0.03 + Math.random() * 0.03;
+                this.vx = (Math.random() - 0.5) * 0.5;
+                this.vy = (Math.random() - 0.5) * 0.5;
+            }
+
+            update() {
+                this.vx += (this.targetX - this.x) * this.speed;
+                this.vy += (this.targetY - this.y) * this.speed;
+
+                this.vx *= 0.92; // 阻尼
+                this.vy *= 0.92;
+
+                this.x += this.vx;
+                this.y += this.vy;
+            }
+
+            draw() {
+                ctx.fillStyle = this.color;
+                ctx.beginPath();
+                ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+                ctx.fill();
+            }
+        }
+
+        // ----------------------------------------------------
+        // III. 形态生成函数 (Canvas 2D 映射)
+        // ----------------------------------------------------
+
+        function onResize() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            if (particles.length > 0) {
+                 mapToStage(currentStage);
+            }
+        }
+
+        function initParticles() {
+            for (let i = 0; i < NUM_PARTICLES; i++) {
+                particles.push(new Particle());
+            }
+            mapToStage(0);
+        }
+        
+        function mapToStage(stage) {
+            targetPositions = [];
+            const W = canvas.width;
+            const H = canvas.height;
+            const C = { x: W / 2, y: H / 2 };
+
+            switch (stage) {
+                case 0: // 星云 (Open Hand)
+                    mainTitleEl.innerText = "爸爸生日快乐！🎂";
+                    for (let i = 0; i < NUM_PARTICLES; i++) {
+                        targetPositions.push({ x: C.x + (Math.random() - 0.5) * W, y: C.y + (Math.random() - 0.5) * H });
+                    }
+                    break;
+                case 1: // 球体
+                    mainTitleEl.innerText = "HAPPY BIRTHDAY: 球体";
+                    const radius = Math.min(W, H) * 0.3;
+                    for (let i = 0; i < NUM_PARTICLES; i++) {
+                        const angle = Math.random() * 2 * Math.PI;
+                        const r = radius * Math.sqrt(Math.random());
+                        targetPositions.push({ x: C.x + r * Math.cos(angle), y: C.y + r * Math.sin(angle) });
+                    }
+                    break;
+                case 2: // 爱心
+                    mainTitleEl.innerText = "HAPPY BIRTHDAY: 爱心";
+                    const scale = Math.min(W, H) * 0.005;
+                    for (let i = 0; i < NUM_PARTICLES; i++) {
+                        const t = 2 * Math.PI * Math.random();
+                        const r = Math.random() * 0.8 + 0.2;
+                        const x = 16 * Math.sin(t) ** 3;
+                        const y = -(13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t));
+                        targetPositions.push({ x: C.x + x * scale * r, y: C.y + y * scale * r });
+                    }
+                    break;
+                case 3: // 文字: HAPPY BIRTHDAY
+                    mainTitleEl.innerText = "HAPPY BIRTHDAY!";
+                    mapTextToPixels("HAPPY\nBIRTHDAY", targetPositions, W, H);
+                    break;
+                case 4: // 文字: TO爸爸 (烟花触发)
+                    mainTitleEl.innerText = "TO爸爸! 🎉 烟花模式已启动！";
+                    isFireworksActive = true;
+                    mapTextToPixels("TO 爸爸", targetPositions, W, H);
+                    break;
+            }
+            
+            for (let i = 0; i < NUM_PARTICLES; i++) {
+                const target = targetPositions[i % targetPositions.length];
+                particles[i].targetX = target.x;
+                particles[i].targetY = target.y;
+            }
+            
+            currentStageEl.innerText = STAGE_NAMES[stage];
+        }
+        
+        // 2D 文本到粒子位置的映射函数
+        function mapTextToPixels(text, positionsArray, canvasW, canvasH) {
+            const tempCanvas = document.createElement('canvas');
+            const tempCtx = tempCanvas.getContext('2d');
+            tempCanvas.width = 600;
+            tempCanvas.height = 300;
+            
+            tempCtx.fillStyle = 'white';
+            tempCtx.textAlign = 'center';
+            tempCtx.font = 'bold 80px Inter, sans-serif';
+            
+            const lines = text.split('\n');
+            const lineHeight = 80;
+            const startY = tempCanvas.height / 2 - (lines.length - 1) * lineHeight / 2;
+
+            lines.forEach((line, index) => {
+                tempCtx.fillText(line, tempCanvas.width / 2, startY + index * lineHeight);
+            });
+
+            const data = tempCtx.getImageData(0, 0, tempCanvas.width, tempCanvas.height).data;
+            const textPixels = [];
+
+            for (let y = 0; y < tempCanvas.height; y += 4) {
+                for (let x = 0; x < tempCanvas.width; x += 4) {
+                    const i = (y * tempCanvas.width + x) * 4;
+                    if (data[i + 3] > 100) {
+                        const mappedX = canvasW / 2 + (x - tempCanvas.width / 2) * 1;
+                        const mappedY = canvasH / 2 + (y - tempCanvas.height / 2) * 1;
+                        textPixels.push({ x: mappedX, y: mappedY });
+                    }
+                }
+            }
+            
+            if (textPixels.length > 0) {
+                for (let i = 0; i < NUM_PARTICLES; i++) {
+                    positionsArray.push(textPixels[i % textPixels.length]);
+                }
+            } else {
+                mapToStage(0); 
+            }
+        }
+        
+        // ----------------------------------------------------
+        // IV. 2D 烟花对象 (重力下坠)
+        // ----------------------------------------------------
+        
+        const FIREWORK_GRAVITY = 0.05;
+        const FIREWORK_FADE = 0.03;
+        
+        class Firework {
+            constructor(x, y) {
+                this.x = x; this.y = y;
+                this.vx = (Math.random() - 0.5) * 4;
+                this.vy = (Math.random() - 1.5) * 4;
+                this.color = `hsl(${Math.random() * 360}, 100%, 70%)`;
+                this.alpha = 1;
+                this.size = Math.random() * 3 + 1;
+                this.gravity = FIREWORK_GRAVITY * Math.random();
+                this.maxLife = Math.random() * 120 + 60;
+                this.life = 0;
+            }
+
+            update() {
+                this.x += this.vx;
+                this.y += this.vy;
+                this.vy += this.gravity;
+                this.alpha -= FIREWORK_FADE / this.maxLife;
+                this.life++;
+            }
+
+            draw() {
+                ctx.fillStyle = this.color;
+                ctx.globalAlpha = this.alpha;
+                ctx.beginPath();
+                ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+                ctx.fill();
+            }
+        }
+
+        function spawnFireworks() {
+            if (isFireworksActive && fireworks.length < 150) {
+                const centerX = canvas.width / 2;
+                const centerY = canvas.height / 2;
+                const x = centerX + (Math.random() - 0.5) * 200;
+                const y = centerY + (Math.random() - 0.5) * 200;
+                
+                for (let i = 0; i < 3; i++) {
+                    fireworks.push(new Firework(x, y));
+                }
+            }
+        }
+
+        // ----------------------------------------------------
+        // V. 交互控制 (手势或点击)
+        // ----------------------------------------------------
+        
+        // 统一的形态切换函数
+        function cycleStage() {
+            const now = Date.now();
+            if (now - lastInteractionTime < COOLDOWN) return;
+
+            currentStage = (currentStage + 1) % STAGE_NAMES.length; 
+            
+            isFireworksActive = false;
+            mapToStage(currentStage);
+            lastInteractionTime = now;
+        }
+        
+        // 握拳和张开手掌检测 (基于 MediaPipe 坐标)
+        function isClosedFist(landmarks) {
+            if (!landmarks || landmarks.length < 9) return false;
+            const tip_4 = landmarks[4]; // Thumb tip
+            const tip_8 = landmarks[8]; // Index finger tip
+            const base_0 = landmarks[0]; // Wrist
+
+            // 计算相对距离
+            const dist_tips = Math.sqrt((tip_4.x - tip_8.x) ** 2 + (tip_4.y - tip_8.y) ** 2);
+            const hand_size = Math.sqrt((base_0.x - tip_8.x) ** 2 + (base_0.y - tip_8.y) ** 2);
+            
+            return dist_tips < hand_size * 0.15; // 如果指尖距离小于手掌尺寸的15%，认为是拳头
+        }
+
+        function isOpenHand(landmarks) {
+            if (!landmarks || landmarks.length < 9) return false;
+            const tip_8 = landmarks[8];
+            const base_0 = landmarks[0];
+            const hand_size = Math.sqrt((base_0.x - tip_8.x) ** 2 + (base_0.y - tip_8.y) ** 2);
+            
+            return hand_size > 0.45; // 如果指尖距离大于手掌尺寸的45%，认为是张开
+        }
+        
+        function handleGestureResults(results) {
+            if (!isMediaPipeReady) return;
+            
+            const now = Date.now();
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+
+                if (isClosedFist(landmarks)) {
+                    statusTextEl.innerText = "手势: 握紧拳头 (切换形态)";
+                    if (now - lastInteractionTime > COOLDOWN) {
+                        cycleStage();
+                    }
+                } else if (isOpenHand(landmarks)) {
+                    statusTextEl.innerText = "手势: 散开手掌 (星云形态)";
+                    if (currentStage !== 0 && (now - lastInteractionTime > COOLDOWN)) {
+                        mapToStage(0);
+                        lastInteractionTime = now;
+                    }
+                } else {
+                    statusTextEl.innerText = "手势: 待机中...";
+                }
+            } else {
+                statusTextEl.innerText = "手势: 已就绪，请面对摄像头...";
+            }
+        }
+        
+        /** Fallback 交互：点击或触摸屏幕切换形态 (仅在手势失败时激活) */
+        function setupFallbackInteraction() {
+            document.body.addEventListener('click', cycleStage);
+            document.body.addEventListener('touchstart', cycleStage);
+            
+            errorMessageEl.classList.remove('hidden'); 
+            statusTextEl.innerText = "手势: 未启用 (使用点击/触摸切换)";
+        }
+
+        /** 初始化 MediaPipe Hands 和摄像头 */
+        async function initMediaPipe() {
+            statusTextEl.innerText = "正在请求摄像头权限，请允许...";
+            
+            video = document.createElement('video');
+            video.autoplay = true;
+            video.style.display = 'none'; 
+            document.body.appendChild(video);
+
+            try {
+                // 1. 请求摄像头流 (在 HTTPS 环境下应该成功)
+                const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+                video.srcObject = stream;
+                
+                statusTextEl.innerText = "摄像头已连接，正在加载 MediaPipe 模型...";
+
+                // 2. 初始化 MediaPipe Hands
+                hands = new Hands({locateFile: (file) => {
+                    return `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469440/${file}`;
+                }});
+                hands.setOptions({
+                    maxNumHands: 1,
+                    modelComplexity: 1,
+                    minDetectionConfidence: 0.5,
+                    minTrackingConfidence: 0.5
+                });
+                hands.onResults(handleGestureResults);
+
+                // 3. 启动视频帧发送到 MediaPipe
+                video.onloadeddata = () => {
+                    video.play();
+                    const cameraInstance = new Camera(video, {
+                        onFrame: async () => {
+                            if (hands) { await hands.send({image: video}); }
+                        },
+                        width: 1280,
+                        height: 720
+                    });
+                    cameraInstance.start();
+                    isMediaPipeReady = true;
+                    statusTextEl.innerText = "手势识别已就绪。请尝试散开手掌！";
+                    errorMessageEl.classList.add('hidden'); // 成功后隐藏错误信息
+                };
+
+            } catch (error) {
+                console.error("MediaPipe/摄像头失败:", error);
+                // 失败时启用点击模式
+                setupFallbackInteraction(); 
+            }
+        }
+
+
+        // ----------------------------------------------------
+        // VI. 主循环
+        // ----------------------------------------------------
+
+        function animate() {
+            // 1. 拖尾效果：用半透明背景色填充
+            ctx.fillStyle = 'rgba(13, 13, 26, 0.2)'; 
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            
+            // 2. 粒子动画
+            ctx.globalAlpha = 1;
+            for (const p of particles) {
+                p.update();
+                p.draw();
+            }
+
+            // 3. 烟花动画
+            if (isFireworksActive) {
+                spawnFireworks();
+            }
+            for (let i = fireworks.length - 1; i >= 0; i--) {
+                const f = fireworks[i];
+                f.update();
+                f.draw();
+                if (f.alpha <= 0 || f.life > f.maxLife) {
+                    fireworks.splice(i, 1);
+                }
+            }
+            
+            requestAnimationFrame(animate);
+        }
+
+        function startApp() {
+            window.addEventListener('resize', onResize, false);
+            onResize(); 
+
+            initParticles();
+            
+            // 尝试启动手势控制 (Vercel/HTTPS 环境下应成功)
+            initMediaPipe(); 
+            
+            // 启动动画循环
+            animate();
+        }
+
+        window.onload = startApp;
+    </script>
+</body>
+</html>
+
